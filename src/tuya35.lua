@@ -10,8 +10,6 @@ local CMD = {
   SESS_KEY_NEG_START  = 3,
   SESS_KEY_NEG_RESP   = 4,
   SESS_KEY_NEG_FINISH = 5,
-  STATUS              = 8,    -- unsolicited DP update pushed by the device
-  HEART_BEAT          = 9,
   CONTROL_NEW         = 0x0d,
   DP_QUERY_NEW        = 0x10,
 }
@@ -54,13 +52,12 @@ function M.pack(seqno, cmd, payload, key, version_header)
     payload = version_header .. payload
   end
   local iv = random_bytes(12)
-  -- GCM ciphertext is exactly as long as the plaintext, so the frame length
-  -- (iv 12 + ciphertext + tag 16, suffix not counted) is known up front and
-  -- the header/AAD can be built before encrypting — a single GCM pass.
-  local length = 12 + #payload + 16
+  local ciphertext, tag = gcm.encrypt(key, iv, payload, nil)
+  local length = #ciphertext + #tag + #iv -- ciphertext + tag(16) + iv(12), suffix not counted
   local header = string.pack(">IHIII", PREFIX_6699, 0, seqno, cmd, length)
   local aad = header:sub(5) -- bytes 5.. (i.e. skip 4-byte prefix)
-  local ciphertext, tag = gcm.encrypt(key, iv, payload, aad)
+  -- NOTE: aad must be computed the same way encrypt used it; redo with real aad
+  ciphertext, tag = gcm.encrypt(key, iv, payload, aad)
   return header .. iv .. ciphertext .. tag .. SUFFIX_6699
 end
 

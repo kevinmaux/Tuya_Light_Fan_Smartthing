@@ -33,20 +33,29 @@ local function get_parent_and_config(device)
   return parent, prefs
 end
 
+-- protocolVersion preference translation now lives in tuya_protocol.lua
+-- (tuya.resolve_version) so it isn't duplicated across files.
+local function get_protocol_version(prefs)
+  return tuya.resolve_version(prefs)
+end
+
 --------------------------------------------------------------------------------
 -- REFRESH: on-demand status query. Works whether triggered from the parent
--- device or either child — always resolves to the parent's session. The
--- reply is applied to both children by the session reader in tuya_protocol.
+-- device or either child — always resolves to the parent's credentials,
+-- queries current dps, and updates both children from the result.
 --------------------------------------------------------------------------------
 function handlers.handle_refresh(driver, device, command)
   local parent, prefs = get_parent_and_config(device)
   if not parent then return end
 
   log.info(string.format("--> Refreshing status from %s", prefs.deviceIp))
-  local ok, err = tuya.request_status(parent)
-  if not ok then
+  local dps, err = tuya.query_status(prefs.deviceIp, prefs.deviceId, prefs.localKey, get_protocol_version(prefs))
+  if not dps then
     log.warn("Tuya refresh failed: " .. tostring(err))
+    return
   end
+
+  tuya.process_incoming_dps(parent, dps)
 end
 
 --------------------------------------------------------------------------------
@@ -63,7 +72,7 @@ function handlers.handle_switch_on(driver, device, command)
 
   -- Construct and send Tuya Local Command (DP = true)
   local payload = { [tostring(dp_id)] = true }
-  if not tuya.set_dps(parent, payload) then return end
+  tuya.send_command(prefs.deviceIp, prefs.deviceId, prefs.localKey, payload, get_protocol_version(prefs))
 
   -- Update tile state
   device:emit_event(capabilities.switch.switch.on())
@@ -80,7 +89,7 @@ function handlers.handle_switch_off(driver, device, command)
 
   -- Construct and send Tuya Local Command (DP = false)
   local payload = { [tostring(dp_id)] = false }
-  if not tuya.set_dps(parent, payload) then return end
+  tuya.send_command(prefs.deviceIp, prefs.deviceId, prefs.localKey, payload, get_protocol_version(prefs))
 
   -- Update tile state
   device:emit_event(capabilities.switch.switch.off())
@@ -97,7 +106,7 @@ function handlers.handle_light_level(driver, device, command)
   log.info(string.format("--> Setting Brightness [%d%%] on [%s] (DP 22)", level, device.label))
 
   local payload = { ["22"] = level }
-  if not tuya.set_dps(parent, payload) then return end
+  tuya.send_command(prefs.deviceIp, prefs.deviceId, prefs.localKey, payload, get_protocol_version(prefs))
 
   device:emit_event(capabilities.switchLevel.level(level))
 end
@@ -117,7 +126,7 @@ function handlers.handle_color_temp(driver, device, command)
   log.info(string.format("--> Setting Color Temp [%dK -> Tuya: %d] (DP 23)", st_temp, tuya_val))
 
   local payload = { ["23"] = tuya_val }
-  if not tuya.set_dps(parent, payload) then return end
+  tuya.send_command(prefs.deviceIp, prefs.deviceId, prefs.localKey, payload, get_protocol_version(prefs))
 
   device:emit_event(capabilities.colorTemperature.colorTemperature(st_temp))
 end
@@ -136,7 +145,7 @@ function handlers.handle_fan_speed(driver, device, command)
   log.info(string.format("--> Setting Fan Speed [%d] on [%s] (DP 62)", tuya_speed, device.label))
 
   local payload = { ["62"] = tuya_speed }
-  if not tuya.set_dps(parent, payload) then return end
+  tuya.send_command(prefs.deviceIp, prefs.deviceId, prefs.localKey, payload, get_protocol_version(prefs))
 
   device:emit_event(capabilities.fanSpeed.fanSpeed(tuya_speed))
 end
