@@ -141,4 +141,26 @@ function handlers.handle_fan_speed(driver, device, command)
   device:emit_event(capabilities.fanSpeed.fanSpeed(tuya_speed))
 end
 
+--------------------------------------------------------------------------------
+-- FAN DIRECTION (mode capability on the fan's "direction" component -> DP 63)
+--------------------------------------------------------------------------------
+function handlers.handle_fan_direction(driver, device, command)
+  local parent, prefs = get_parent_and_config(device)
+  if not parent then return end
+
+  local mode = command.args.mode
+  local tuya_value = tuya.direction_to_tuya(mode)
+  if not tuya_value then
+    log.warn("Unsupported fan direction: " .. tostring(mode))
+    return
+  end
+
+  log.info(string.format("--> Setting Fan Direction [%s] on [%s] (DP 63)", mode, device.label))
+
+  local payload = { ["63"] = tuya_value }
+  if not tuya.set_dps(parent, payload) then return end
+
+  tuya.emit_direction(device, mode)
+end
+
 return handlers
