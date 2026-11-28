@@ -1,11 +1,21 @@
 -- src/aes.lua
--- Full Pure-Lua AES-128-ECB with PKCS7 Padding for Tuya Devices
--- Also exposes raw key expansion / single-block encryption so gcm.lua can
--- build AES-128-CTR + GHASH (AES-GCM) on top, for Tuya protocol 3.4/3.5.
+-- Pure-Lua (5.3+) AES-128 encryption for Tuya devices.
+--
+-- Uses the classic 32-bit "T-table" formulation (SubBytes + ShiftRows +
+-- MixColumns folded into four 256-entry lookup tables), which is ~10x faster
+-- in pure Lua than computing MixColumns with per-byte GF multiplications.
+-- That matters on the hub: every Tuya 3.5 message is AES-GCM encrypted.
+--
+-- Public API:
+--   aes.expand_key(key)            -> opaque round-key schedule
+--   aes.encrypt_block_str(blk, rk) -> 16-byte ciphertext string
+--   aes.encrypt_words(a,b,c,d, rk) -> 4 x 32-bit ciphertext words (fast path for GCM)
+--   aes.encrypt_ecb(data, key)     -> AES-128-ECB with PKCS7 padding
+--   aes.encrypt_ecb_nopad(data, key)
 local aes = {}
 
 local SBOX = {
-  0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+  [0]=0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
   0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
   0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
   0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
@@ -25,82 +35,64 @@ local SBOX = {
 
 local RCON = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36}
 
--- Galois Field multiplication (AES MixColumns field, not GCM's GHASH field)
-local function gmul(a, b)
-  local p = 0
-  for _ = 1, 8 do
-    if (b & 1) ~= 0 then p = p ~ a end
-    local hi = (a & 0x80) ~= 0
-    a = (a << 1) & 0xFF
-    if hi then a = a ~ 0x1b end
-    b = b >> 1
-  end
-  return p
+-- Build the T-tables once at load time (1024 small integers, ~negligible).
+-- Te0[x] = [2*S(x), S(x), S(x), 3*S(x)] as a big-endian 32-bit word; Te1..Te3
+-- are byte-rotations of Te0. S0..S3 are the S-box pre-shifted into each byte
+-- lane, used by the final round (no MixColumns).
+local Te0, Te1, Te2, Te3 = {}, {}, {}, {}
+local S0, S1, S2, S3 = {}, {}, {}, {}
+for x = 0, 255 do
+  local s = SBOX[x]
+  local s2 = (s << 1) & 0xFF
+  if s & 0x80 ~= 0 then s2 = s2 ~ 0x1b end
+  local s3 = s2 ~ s
+  Te0[x] = (s2 << 24) | (s << 16) | (s << 8) | s3
+  Te1[x] = (s3 << 24) | (s2 << 16) | (s << 8) | s
+  Te2[x] = (s << 24) | (s3 << 16) | (s2 << 8) | s
+  Te3[x] = (s << 24) | (s << 16) | (s3 << 8) | s2
+  S0[x] = s << 24
+  S1[x] = s << 16
+  S2[x] = s << 8
+  S3[x] = s
 end
 
--- Generates 11 round keys from the 16-byte local key
+-- AES-128 key schedule as 44 big-endian 32-bit words, rk[0..43].
 local function key_expansion(key)
-  local w = {}
-  for i = 1, #key do w[i] = string.byte(key, i) end
-  for i = 17, 176, 4 do
-    local t = {w[i-4], w[i-3], w[i-2], w[i-1]}
-    if (i - 1) % 16 == 0 then
-      t = {SBOX[t[2]+1] ~ RCON[(i-1)//16], SBOX[t[3]+1], SBOX[t[4]+1], SBOX[t[1]+1]}
+  local rk = {}
+  rk[0], rk[1], rk[2], rk[3] = string.unpack(">I4I4I4I4", key)
+  for i = 4, 43 do
+    local t = rk[i - 1]
+    if i % 4 == 0 then
+      -- RotWord + SubWord + Rcon
+      t = S0[(t >> 16) & 0xFF] | S1[(t >> 8) & 0xFF] | S2[t & 0xFF] | S3[(t >> 24) & 0xFF]
+      t = t ~ (RCON[i // 4] << 24)
     end
-    w[i]   = w[i-16] ~ t[1]
-    w[i+1] = w[i-15] ~ t[2]
-    w[i+2] = w[i-14] ~ t[3]
-    w[i+3] = w[i-13] ~ t[4]
+    rk[i] = rk[i - 4] ~ t
   end
-  return w
+  return rk
 end
 
-local function add_round_key(state, w, round)
-  for i = 1, 16 do
-    state[i] = state[i] ~ w[(round * 16) + i]
+-- Encrypts one block given as four big-endian 32-bit words.
+local function encrypt_words(s0, s1, s2, s3, rk)
+  s0 = s0 ~ rk[0]; s1 = s1 ~ rk[1]; s2 = s2 ~ rk[2]; s3 = s3 ~ rk[3]
+  local t0, t1, t2, t3
+  local k = 4
+  for _ = 1, 9 do
+    t0 = Te0[s0 >> 24] ~ Te1[(s1 >> 16) & 0xFF] ~ Te2[(s2 >> 8) & 0xFF] ~ Te3[s3 & 0xFF] ~ rk[k]
+    t1 = Te0[s1 >> 24] ~ Te1[(s2 >> 16) & 0xFF] ~ Te2[(s3 >> 8) & 0xFF] ~ Te3[s0 & 0xFF] ~ rk[k + 1]
+    t2 = Te0[s2 >> 24] ~ Te1[(s3 >> 16) & 0xFF] ~ Te2[(s0 >> 8) & 0xFF] ~ Te3[s1 & 0xFF] ~ rk[k + 2]
+    t3 = Te0[s3 >> 24] ~ Te1[(s0 >> 16) & 0xFF] ~ Te2[(s1 >> 8) & 0xFF] ~ Te3[s2 & 0xFF] ~ rk[k + 3]
+    s0, s1, s2, s3 = t0, t1, t2, t3
+    k = k + 4
   end
+  -- final round: SubBytes + ShiftRows + AddRoundKey
+  return
+    (S0[s0 >> 24] | S1[(s1 >> 16) & 0xFF] | S2[(s2 >> 8) & 0xFF] | S3[s3 & 0xFF]) ~ rk[40],
+    (S0[s1 >> 24] | S1[(s2 >> 16) & 0xFF] | S2[(s3 >> 8) & 0xFF] | S3[s0 & 0xFF]) ~ rk[41],
+    (S0[s2 >> 24] | S1[(s3 >> 16) & 0xFF] | S2[(s0 >> 8) & 0xFF] | S3[s1 & 0xFF]) ~ rk[42],
+    (S0[s3 >> 24] | S1[(s0 >> 16) & 0xFF] | S2[(s1 >> 8) & 0xFF] | S3[s2 & 0xFF]) ~ rk[43]
 end
-
-local function sub_bytes(state)
-  for i = 1, 16 do
-    state[i] = SBOX[state[i] + 1]
-  end
-end
-
-local function shift_rows(state)
-  state[1], state[5], state[9], state[13] = state[1], state[5], state[9], state[13]
-  state[2], state[6], state[10], state[14] = state[6], state[10], state[14], state[2]
-  state[3], state[7], state[11], state[15] = state[11], state[15], state[3], state[7]
-  state[4], state[8], state[12], state[16] = state[16], state[4], state[8], state[12]
-end
-
-local function mix_columns(state)
-  for i = 0, 3 do
-    local col = i * 4
-    local s0, s1, s2, s3 = state[col+1], state[col+2], state[col+3], state[col+4]
-    state[col+1] = gmul(0x02, s0) ~ gmul(0x03, s1) ~ s2 ~ s3
-    state[col+2] = s0 ~ gmul(0x02, s1) ~ gmul(0x03, s2) ~ s3
-    state[col+3] = s0 ~ s1 ~ gmul(0x02, s2) ~ gmul(0x03, s3)
-    state[col+4] = gmul(0x03, s0) ~ s1 ~ s2 ~ gmul(0x02, s3)
-  end
-end
-
-local function aes_encrypt_block(block, w)
-  local state = {table.unpack(block)}
-
-  add_round_key(state, w, 0)
-  for round = 1, 9 do
-    sub_bytes(state)
-    shift_rows(state)
-    mix_columns(state)
-    add_round_key(state, w, round)
-  end
-  sub_bytes(state)
-  shift_rows(state)
-  add_round_key(state, w, 10)
-
-  return state
-end
+aes.encrypt_words = encrypt_words
 
 -- Public: expand a 16-byte key into the round-key schedule.
 function aes.expand_key(key)
@@ -110,45 +102,33 @@ function aes.expand_key(key)
   return key_expansion(key)
 end
 
--- Public: encrypt exactly one 16-byte block (given as a Lua string) and
--- return the ciphertext block as a 16-byte string. `w` is a schedule from
--- aes.expand_key(), passed in so callers doing many blocks (CTR/GCM) only
--- pay the key-expansion cost once.
-function aes.encrypt_block_str(block_str, w)
-  local block = {string.byte(block_str, 1, 16)}
-  local out = aes_encrypt_block(block, w)
-  local chars = {}
-  for i = 1, 16 do chars[i] = string.char(out[i]) end
-  return table.concat(chars)
+-- Public: encrypt exactly one 16-byte block (Lua string) with a schedule from
+-- aes.expand_key(); returns the 16-byte ciphertext string.
+function aes.encrypt_block_str(block_str, rk)
+  local a, b, c, d = string.unpack(">I4I4I4I4", block_str)
+  return string.pack(">I4I4I4I4", encrypt_words(a, b, c, d, rk))
 end
 
+local function ecb(data, key)
+  local rk = key_expansion(key)
+  local out = {}
+  for pos = 1, #data, 16 do
+    local a, b, c, d = string.unpack(">I4I4I4I4", data, pos)
+    out[#out + 1] = string.pack(">I4I4I4I4", encrypt_words(a, b, c, d, rk))
+  end
+  return table.concat(out)
+end
+
+-- AES-128-ECB with PKCS7 padding.
 function aes.encrypt_ecb(data, key)
   if #key ~= 16 then
     error("Key must be 16 bytes for AES-128")
   end
-
-  -- Apply PKCS7 Padding to fit 16-byte blocks
   local pad = 16 - (#data % 16)
-  data = data .. string.char(pad):rep(pad)
-
-  local w = key_expansion(key)
-  local out = {}
-
-  for b = 1, #data, 16 do
-    local block = {string.byte(data, b, b + 15)}
-    local encrypted_block = aes_encrypt_block(block, w)
-
-    for i = 1, 16 do
-      table.insert(out, string.char(encrypted_block[i]))
-    end
-  end
-
-  return table.concat(out)
+  return ecb(data .. string.rep(string.char(pad), pad), key)
 end
 
--- Public: AES-128-ECB encrypt with NO padding (caller guarantees a multiple
--- of 16 bytes). Used for the Tuya 3.4 session-key negotiation, which
--- ECB-encrypts exactly 16 or 32 raw bytes with no PKCS7 padding.
+-- AES-128-ECB with NO padding (caller guarantees a multiple of 16 bytes).
 function aes.encrypt_ecb_nopad(data, key)
   if #key ~= 16 then
     error("Key must be 16 bytes for AES-128")
@@ -156,16 +136,7 @@ function aes.encrypt_ecb_nopad(data, key)
   if #data % 16 ~= 0 then
     error("encrypt_ecb_nopad: data length must be a multiple of 16")
   end
-  local w = key_expansion(key)
-  local out = {}
-  for b = 1, #data, 16 do
-    local block = {string.byte(data, b, b + 15)}
-    local encrypted_block = aes_encrypt_block(block, w)
-    for i = 1, 16 do
-      table.insert(out, string.char(encrypted_block[i]))
-    end
-  end
-  return table.concat(out)
+  return ecb(data, key)
 end
 
 return aes

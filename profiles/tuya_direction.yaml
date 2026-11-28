@@ -1,0 +1,13 @@
+name: tuya-child-direction
+components:
+  - id: main
+    capabilities:
+      # Rotation direction (Tuya DP 63 "fan_direction": forward / reverse).
+      # SmartThings has no dedicated fan-direction capability, so this uses
+      # the standard "mode" capability, whose choices the driver supplies.
+      - id: mode
+        version: 1
+      - id: refresh
+        version: 1
+    categories:
+      - name: Fan
