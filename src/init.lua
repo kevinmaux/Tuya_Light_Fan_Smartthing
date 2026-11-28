@@ -30,10 +30,16 @@ end
 
 local function device_init(driver, device)
   if device.parent_assigned_child_key == nil then
-    local connected = tuya.connect(device)
-    if connected then
-      handlers.handle_refresh(driver, device, {})
-    end
+    -- Protocol 3.5: opens the persistent session in the background; the
+    -- current state is queried automatically as soon as it is up.
+    -- Protocol 3.3: one-off connectivity check.
+    tuya.start(device)
+  end
+end
+
+local function device_removed(driver, device)
+  if device.parent_assigned_child_key == nil then
+    tuya.stop(device)
   end
 end
 
@@ -68,12 +74,10 @@ local function info_changed(driver, device, event, args)
           label = "Ceiling Fan"
         })
       end
-      local connected = tuya.connect(device)
-      if connected then
-        -- Pull real current state instead of leaving the hardcoded
-        -- off/100/2700K defaults from device_init in place.
-        handlers.handle_refresh(driver, device, {})
-      end
+      -- (Re)starts the session only if IP / ID / key / protocol changed,
+      -- then pulls the real current state.
+      tuya.start(device)
+      tuya.request_status(device)
     else
       log.warn("Parent settings incomplete. Check Device IP, ID, and Key.")
     end
@@ -84,7 +88,8 @@ local tuya_driver = Driver("Tuya_Light_Fan_Smartthing", {
   discovery = discovery_handler,
   lifecycle_handlers = {
     init = device_init,
-    infoChanged = info_changed
+    infoChanged = info_changed,
+    removed = device_removed
   },
   capability_handlers = {
     [capabilities.switch.ID] = {
