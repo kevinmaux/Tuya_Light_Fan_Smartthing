@@ -28,29 +28,8 @@ local function discovery_handler(driver, _, should_continue)
   driver:try_create_device(parent_metadata)
 end
 
--- Publishes the Forward / Reverse choices for the fan's Direction control.
--- Returns false if the device is still on the old profile without it.
-local function publish_direction_modes(device)
-  local comp = device.profile and device.profile.components
-    and device.profile.components.direction
-  if not comp then return false end
-  local hidden = { visibility = { displayed = false } }
-  device:emit_component_event(comp, capabilities.mode.supportedModes(tuya.DIRECTION_MODES, hidden))
-  if capabilities.mode.supportedArguments then
-    device:emit_component_event(comp, capabilities.mode.supportedArguments(tuya.DIRECTION_MODES, hidden))
-  end
-  return true
-end
-
 local function device_init(driver, device)
-  if device.parent_assigned_child_key == "fan" then
-    if not publish_direction_modes(device) then
-      -- Fan created before the Direction control existed: move it onto the
-      -- updated profile (infoChanged then publishes the choices).
-      log.info("Moving [" .. tostring(device.label) .. "] to the profile with the Direction control")
-      device:try_update_metadata({ profile = "tuya-child-fan" })
-    end
-  elseif device.parent_assigned_child_key == nil then
+  if device.parent_assigned_child_key == nil then
     -- Protocol 3.5: opens the persistent session in the background; the
     -- current state is queried automatically as soon as it is up.
     -- Protocol 3.3: one-off connectivity check.
@@ -66,14 +45,6 @@ end
 
 local function info_changed(driver, device, event, args)
   log.info("--> Settings updated on device: " .. tostring(device.label))
-
-  if device.parent_assigned_child_key == "fan" then
-    -- e.g. right after the profile update from device_init
-    if publish_direction_modes(device) then
-      tuya.request_status(device:get_parent_device()) -- fill in the current direction
-    end
-    return
-  end
 
   if device.parent_assigned_child_key == nil then
     local ip = device.preferences.deviceIp
@@ -133,9 +104,6 @@ local tuya_driver = Driver("Tuya_Light_Fan_Smartthing", {
     },
     [capabilities.fanSpeed.ID] = {
       [capabilities.fanSpeed.commands.setFanSpeed.NAME] = handlers.handle_fan_speed,
-    },
-    [capabilities.mode.ID] = {
-      [capabilities.mode.commands.setMode.NAME] = handlers.handle_fan_direction,
     },
     [capabilities.refresh.ID] = {
       [capabilities.refresh.commands.refresh.NAME] = handlers.handle_refresh,

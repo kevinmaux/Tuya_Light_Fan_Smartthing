@@ -73,26 +73,6 @@ local function tuya_to_kelvin(v)
   return math.floor(2700 + (v / 1000) * (6500 - 2700) + 0.5)
 end
 
--- Fan rotation direction: Tuya DP 63 ("forward" / "reverse") <-> the
--- SmartThings "mode" capability on the fan child's "direction" component.
-tuya_lan.DIRECTION_MODES = { "Forward", "Reverse" }
-local DIRECTION_TO_TUYA = { Forward = "forward", Reverse = "reverse" }
-local DIRECTION_FROM_TUYA = { forward = "Forward", reverse = "Reverse" }
-
-function tuya_lan.direction_to_tuya(mode)
-  return DIRECTION_TO_TUYA[mode]
-end
-
--- Emits the direction on the fan child; no-op if the device is still on the
--- old profile (no "direction" component yet).
-function tuya_lan.emit_direction(fan_child, mode)
-  local comp = fan_child.profile and fan_child.profile.components
-    and fan_child.profile.components.direction
-  if comp then
-    fan_child:emit_component_event(comp, capabilities.mode.mode(mode))
-  end
-end
-
 function tuya_lan.process_incoming_dps(parent_device, dps)
   if not parent_device or not dps then return end
 
@@ -117,14 +97,6 @@ function tuya_lan.process_incoming_dps(parent_device, dps)
   end
   if type(dps["62"]) == "number" and fan_child then
     fan_child:emit_event(capabilities.fanSpeed.fanSpeed(dps["62"]))
-  end
-  if dps["63"] ~= nil and fan_child then
-    local mode = DIRECTION_FROM_TUYA[dps["63"]]
-    if mode then
-      tuya_lan.emit_direction(fan_child, mode)
-    else
-      log.warn("Unknown fan direction value from device (DP 63): " .. tostring(dps["63"]))
-    end
   end
 end
 
@@ -487,20 +459,6 @@ local function handle_frame(conn, frame)
           if not covers(dps, e.dps) then still[#still + 1] = e end
         end
         conn.inflight = still
-        -- A reply produced before our command reached the device (e.g. a
-        -- status query answered just before) still carries the old values;
-        -- don't let it overwrite what the app shows for DPs still in flight.
-        if #still > 0 then
-          local fresh = {}
-          for k, v in pairs(dps) do
-            local stale = false
-            for _, e in ipairs(still) do
-              if e.dps[k] ~= nil and e.dps[k] ~= v then stale = true; break end
-            end
-            if not stale then fresh[k] = v end
-          end
-          dps = fresh
-        end
       end
       log.debug(string.format("[tuya] cmd 0x%02X dps: %s", cmd, body))
       local ok, perr = pcall(tuya_lan.process_incoming_dps, conn.device, dps)
