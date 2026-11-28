@@ -28,8 +28,9 @@ local function discovery_handler(driver, _, should_continue)
   driver:try_create_device(parent_metadata)
 end
 
--- Publishes the Forward / Reverse choices on the "Ceiling Fan Direction"
--- device (its own child device, so the existing fan device never changes).
+-- Publishes the Forward / Reverse choices on a "Ceiling Fan Direction" device
+-- left over from the previous version (no longer created; delete it in the
+-- app — direction is now the fan's "Reverse direction" switch).
 local function publish_direction_modes(device)
   local hidden = { visibility = { displayed = false } }
   device:emit_event(capabilities.mode.supportedModes(tuya.DIRECTION_MODES, hidden))
@@ -50,24 +51,6 @@ local function child_spec(parent, key, profile, model, label)
   }
 end
 
--- Creates the Direction child for setups whose light/fan children already
--- exist (i.e. installed before this feature). Guarded so overlapping
--- init/infoChanged calls don't create it twice while creation is pending.
-local direction_requested = {} -- [parent id] = os.time() of the request
-local function ensure_direction_child(driver, parent)
-  local has_children, has_direction = false, false
-  for _, child in ipairs(parent:get_child_list()) do
-    if child.parent_assigned_child_key == "direction" then has_direction = true end
-    has_children = true
-  end
-  if has_direction or not has_children then return end
-  if os.time() - (direction_requested[parent.id] or 0) < 60 then return end
-  direction_requested[parent.id] = os.time()
-  log.info("Creating the Ceiling Fan Direction device")
-  driver:try_create_device(child_spec(parent, "direction", "tuya-child-direction",
-    "WMC500-FanDirection", "Ceiling Fan Direction"))
-end
-
 local function device_init(driver, device)
   if device.parent_assigned_child_key == "direction" then
     publish_direction_modes(device)
@@ -76,7 +59,6 @@ local function device_init(driver, device)
     -- current state is queried automatically as soon as it is up.
     -- Protocol 3.3: one-off connectivity check.
     tuya.start(device)
-    ensure_direction_child(driver, device)
   end
 end
 
@@ -89,6 +71,13 @@ end
 local function info_changed(driver, device, event, args)
   log.info("--> Settings updated on device: " .. tostring(device.label))
 
+  if device.parent_assigned_child_key == "fan" then
+    -- e.g. SmartThings just moved the fan to the profile with "Reverse
+    -- direction": fetch the current state so that switch shows it.
+    tuya.request_status(device:get_parent_device())
+    return
+  end
+
   if device.parent_assigned_child_key == nil then
     local ip = device.preferences.deviceIp
     local devId = device.preferences.deviceId
@@ -100,11 +89,6 @@ local function info_changed(driver, device, event, args)
         log.info("Tuya credentials detected! Spawning child endpoints...")
         driver:try_create_device(child_spec(device, "light", "tuya-child-light", "WMC500-Light", "Ceiling Light"))
         driver:try_create_device(child_spec(device, "fan", "tuya-child-fan", "WMC500-Fan", "Ceiling Fan"))
-        direction_requested[device.id] = os.time()
-        driver:try_create_device(child_spec(device, "direction", "tuya-child-direction",
-          "WMC500-FanDirection", "Ceiling Fan Direction"))
-      else
-        ensure_direction_child(driver, device)
       end
       -- (Re)starts the session only if IP / ID / key / protocol changed,
       -- then pulls the real current state.

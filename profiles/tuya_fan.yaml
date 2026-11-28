@@ -10,3 +10,11 @@ components:
         version: 1
     categories:
       - name: Fan
+  # Rotation direction (Tuya DP 63 "fan_direction"): On = reverse,
+  # Off = forward. A plain switch is used because SmartThings has no
+  # fan-direction capability and the generic "mode" picker errors in the app.
+  - id: reverse
+    label: "Reverse direction"
+    capabilities:
+      - id: switch
+        version: 1

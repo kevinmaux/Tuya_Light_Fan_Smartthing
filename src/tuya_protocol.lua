@@ -89,6 +89,17 @@ function tuya_lan.emit_direction(direction_child, mode)
   direction_child:emit_event(capabilities.mode.mode(mode))
 end
 
+-- Fan device "Reverse direction" component (switch: on = reverse). No-op
+-- until SmartThings has moved the fan device to the profile that has it.
+function tuya_lan.emit_reverse(fan_child, reverse)
+  local comp = fan_child.profile and fan_child.profile.components
+    and fan_child.profile.components.reverse
+  if comp then
+    fan_child:emit_component_event(comp,
+      reverse and capabilities.switch.switch.on() or capabilities.switch.switch.off())
+  end
+end
+
 function tuya_lan.process_incoming_dps(parent_device, dps)
   if not parent_device or not dps then return end
 
@@ -115,10 +126,11 @@ function tuya_lan.process_incoming_dps(parent_device, dps)
   if type(dps["62"]) == "number" and fan_child then
     fan_child:emit_event(capabilities.fanSpeed.fanSpeed(dps["62"]))
   end
-  if dps["63"] ~= nil and direction_child then
+  if dps["63"] ~= nil then
     local mode = DIRECTION_FROM_TUYA[dps["63"]]
     if mode then
-      tuya_lan.emit_direction(direction_child, mode)
+      if fan_child then tuya_lan.emit_reverse(fan_child, mode == "Reverse") end
+      if direction_child then tuya_lan.emit_direction(direction_child, mode) end
     else
       log.warn("Unknown fan direction value from device (DP 63): " .. tostring(dps["63"]))
     end

@@ -52,7 +52,18 @@ end
 --------------------------------------------------------------------------------
 -- SWITCH COMMANDS (DP 20 for Light, DP 60 for Fan)
 --------------------------------------------------------------------------------
+-- Fan "Reverse direction" component: On = reverse, Off = forward (DP 63)
+local function set_fan_reverse(device, reverse)
+  local parent = get_parent_and_config(device)
+  if not parent then return end
+  local value = reverse and "reverse" or "forward"
+  log.info(string.format("--> Setting Fan Direction [%s] on [%s] (DP 63)", value, device.label))
+  if not tuya.set_dps(parent, { ["63"] = value }) then return end
+  tuya.emit_reverse(device, reverse)
+end
+
 function handlers.handle_switch_on(driver, device, command)
+  if command and command.component == "reverse" then return set_fan_reverse(device, true) end
   local parent, prefs = get_parent_and_config(device)
   if not parent then return end
 
@@ -70,6 +81,7 @@ function handlers.handle_switch_on(driver, device, command)
 end
 
 function handlers.handle_switch_off(driver, device, command)
+  if command and command.component == "reverse" then return set_fan_reverse(device, false) end
   local parent, prefs = get_parent_and_config(device)
   if not parent then return end
 
@@ -142,7 +154,9 @@ function handlers.handle_fan_speed(driver, device, command)
 end
 
 --------------------------------------------------------------------------------
--- FAN DIRECTION (mode capability on the fan's "direction" component -> DP 63)
+-- FAN DIRECTION on the separate "Ceiling Fan Direction" device (mode
+-- capability -> DP 63). No longer created; kept only so a device left over
+-- from the previous version doesn't break. Delete it in the app.
 --------------------------------------------------------------------------------
 function handlers.handle_fan_direction(driver, device, command)
   local parent, prefs = get_parent_and_config(device)
